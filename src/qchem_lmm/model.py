@@ -1,31 +1,40 @@
 import os
-os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, Subset
 from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, Subset
 
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
-from transformers import Trainer, TrainingArguments, TrainerCallback
-from transformers import AutoConfig, AutoTokenizer, LlamaForCausalLM
-
-from peft import LoraConfig, get_peft_model, TaskType, prepare_model_for_kbit_training
-
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    BitsAndBytesConfig,
+    LlamaForCausalLM,
+    Trainer,
+    TrainerCallback,
+    TrainingArguments,
+)
+from peft import (
+    LoraConfig,
+    PeftModel,
+    TaskType,
+    get_peft_model,
+    prepare_model_for_kbit_training,
+)
 from torch_geometric.data import Batch
-
-from qchem.model import GModel, GraphNet
-from qchem.dataset import PGDS
-
-from cosmosis.model import CModel
 
 
 class Llama(nn.Module):
     def __init__(
         self,
-        model_id = "akjindal53244/Llama-3.1-Storm-8B",
-        use_dummy = False,
-        dummy_dir ".data/dummy-llama-3.1-storm",
+        model_id="meta-llama/Llama-3.2-1B-Instruct",
+        use_dummy=False,
+        dummy_dir=".data/dummy",
+        device="cuda:0",
     ):
         super().__init__()
         self.use_dummy = use_dummy
@@ -35,29 +44,28 @@ class Llama(nn.Module):
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+        load_kwargs = {
+            "dtype": torch.bfloat16,
+            "device_map": {"": device},
+            "attn_implementation": "sdpa",
+        }
+
         if not self.use_dummy:
-            quantization_config = BitsAndBytesConfig(
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.bfloat16,
+                bnb_4bit_compute_dtype=torch.float16,
                 bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
+                bnb_4bit_use_double_quant=False,
             )
-            base_model = AutoModelForCausalLM.from_pretrained(
-                self.model_id,
-                quantization_config=quantization_config,
-                torch_dtype=torch.bfloat16,
-                device_map="auto",
-                cache_dir="./model/huggingface",
-            )
+            load_kwargs["cache_dir"] = "./model/huggingface"
+            base_model = AutoModelForCausalLM.from_pretrained(self.model_id, **load_kwargs)
             base_model = prepare_model_for_kbit_training(
-                base_model, use_gradient_checkpointing=True
+                base_model,
+                use_gradient_checkpointing=True,
+                gradient_checkpointing_kwargs={"use_reentrant": False},
             )
         else:
-            base_model = AutoModelForCausalLM.from_pretrained(
-                self.model_id,
-                torch_dtype=torch.bfloat16,
-                device_map="auto",
-            )
+            base_model = AutoModelForCausalLM.from_pretrained(self.model_id, **load_kwargs)
 
         base_model.enable_input_require_grads()
 
@@ -69,9 +77,8 @@ class Llama(nn.Module):
             bias="none",
             task_type=TaskType.CAUSAL_LM,
         )
-
         self.model = get_peft_model(base_model, self.lora_config)
-
+            
     @staticmethod
     def _build_dummy_model(source_id: str, dummy_dir: str) -> str:
         """Creates and caches a tiny dummy Storm-8B model if it doesn't exist yet."""
@@ -80,7 +87,6 @@ class Llama(nn.Module):
             tokenizer = AutoTokenizer.from_pretrained(source_id)
             config = AutoConfig.from_pretrained(source_id)
 
-            # Dimensions divisible by 64 ensure compatibility with LoRA & attention heads
             config.hidden_size = 64
             config.intermediate_size = 128
             config.num_hidden_layers = 2
@@ -101,18 +107,17 @@ class Llama(nn.Module):
         return self.model.generate(**kwargs)
 
     def gradient_checkpointing_enable(self, **kwargs):
-        self.model.gradient_checkpointing_enable()
+        self.model.gradient_checkpointing_enable(**kwargs)
+
+    def enable_input_require_grads(self):
+        self.model.enable_input_require_grads()
 
     def get_input_embeddings(self):
         return self.model.get_input_embeddings()
 
 
-class GraphCollator():
-
-    """
-    takes the molecule dataset and input strings and returns LMM model inputs
-    output dictionary must match the model.forward() inputs
-    """
+class GraphCollator:
+    """Collates PyG Data objects with chat prompt tokens for GLMM."""
 
     def __init__(
         self,
@@ -120,65 +125,56 @@ class GraphCollator():
         labels=True,
         prefix_str=(
             "The following is a molecular structure graph representation. "
-            "Analyze its properties: "),
-        suffix_str=("Predict the internal energy U0 value of this molecule: "),
-        **kwargs):
-        
+            "Analyze its properties: "
+        ),
+        suffix_str="Predict the internal energy U0 value of this molecule: ",
+        **kwargs,
+    ):
         self.tokenizer = tokenizer
-        self.labels = labels  # False = inference / generate
+        self.labels = labels
 
         self.prefix_str = (
-            f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prefix_str}")
+            f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prefix_str}"
+        )
         self.prefix_ids = self.tokenizer.encode(self.prefix_str, add_special_tokens=False)
 
         self.suffix_str = (
             f"\n{suffix_str}<|eot_id|>"
-            "<|start_header_id|>assistant<|end_header_id|>\n\n")
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        )
         self.suffix_ids = self.tokenizer.encode(self.suffix_str, add_special_tokens=False)
-        
+
     def __call__(self, molecules):
-        """
-        molecules = [Data, Data, ...]
-        """
         batch_obj = Batch.from_data_list(molecules)
         batch_size = batch_obj.num_graphs
 
-        prefix_ids = torch.tensor(self.prefix_ids, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
-        suffix_ids = torch.tensor(self.suffix_ids, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
-        # matches the input for model.forward() 
-        out = {"batch_obj": batch_obj,
-               "prefix_ids": prefix_ids,
-               "suffix_ids": suffix_ids,
-               "labels": None}
-        
+        prefix_ids = torch.tensor(self.prefix_ids, dtype=torch.long).unsqueeze(0).expand(batch_size, -1).clone()
+        suffix_ids = torch.tensor(self.suffix_ids, dtype=torch.long).unsqueeze(0).expand(batch_size, -1).clone()
+
+        out = {
+            "batch_obj": batch_obj,
+            "prefix_ids": prefix_ids,
+            "suffix_ids": suffix_ids,
+            "labels": None,
+        }
+
         if self.labels and hasattr(batch_obj, "y") and batch_obj.y is not None:
-            target = batch_obj.y.squeeze(-1).tolist()
-            # if batch size is 1, unsqueeze
-            if isinstance(target, float):
-                target = [target]
-                
-            label_str = [f"{val:.4f}<|eot_id|>" for val in target]
-            label_ids = self.tokenizer(label_str,padding=False,add_special_tokens=False,)["input_ids"]
-            # [[label_id,label_id,...],[label_id,label_id,...],...]
-            out["labels"] = [torch.tensor(label, dtype=torch.long) for label in label_ids]
-            
+            targets = batch_obj.y.reshape(-1).tolist()
+            label_strs = [f"{val:.4f}<|eot_id|>" for val in targets]
+            label_ids = self.tokenizer(
+                label_strs, padding=False, add_special_tokens=False
+            )["input_ids"]
+            out["labels"] = [torch.tensor(ids, dtype=torch.long) for ids in label_ids]
+
         if hasattr(batch_obj, "y"):
             del batch_obj.y
 
-        return out        
+        return out
+
 
 class GLMM(nn.Module):
-    """
-    Graph Large Multimodal Model
-    
-    training_input = [prefix_embed + graph_embed + suffix_embed + label_embed + padding]
-    labels = [-100 + -100 + -100 + label_ids + -100]
-    mask = [1 + 1 + 1 + 1 + 0]
-    
-    inference_input = [padding + prefix_embed + graph_embed + suffix_embed]
-    labels = None
-    mask = [0 + 1 + 1 + 1]
-    """
+    """Graph Large Multimodal Model."""
+
     def __init__(
         self,
         gnn,
@@ -197,7 +193,6 @@ class GLMM(nn.Module):
         self.tokenizer = self.llm.tokenizer
         self.gnn = gnn
 
-        # Automatically match dummy (64) or full Storm-8B (4096) dimension
         actual_llm_dim = llm_dim or self.llm.get_input_embeddings().embedding_dim
         self.projection_layer = nn.Linear(out_dim, actual_llm_dim).to(
             device=self.device, dtype=torch.bfloat16
@@ -218,17 +213,13 @@ class GLMM(nn.Module):
 
         batch_obj = batch_obj.to(self.device)
         batch_size, ptr = batch_obj.num_graphs, batch_obj.ptr
-
         batch_gnn_embed = self.gnn(batch_obj)
+
         batch_embed, batch_mask, batch_labels = [], [], []
 
         for i in range(batch_size):
-            gnn_embed = batch_gnn_embed[ptr[i] : ptr[i + 1]].to(torch.bfloat16) # [n_atoms, d_embedding]
-            gnn_proj = self.projection_layer(gnn_embed) # [n_atoms, d_projection]
-
-            embed_segs = [prefix_embed, gnn_proj, suffix_embed]
-            if labels is not None:
-                embed_segs.append(label_embed[i])
+            gnn_embed = batch_gnn_embed[ptr[i] : ptr[i + 1]].to(torch.bfloat16)
+            gnn_proj = self.projection_layer(gnn_embed)
 
             embed_segs = [prefix_embed[i], gnn_proj, suffix_embed[i]]
             if labels is not None:
@@ -236,16 +227,13 @@ class GLMM(nn.Module):
 
             embed = torch.cat(embed_segs, dim=0)
             embed_len = embed.size(0)
-            mask = torch.ones(embed_len, dtype=torch.long, device=self.device)
-
             batch_embed.append(embed)
-            batch_mask.append(mask)
+            batch_mask.append(torch.ones(embed_len, dtype=torch.long, device=self.device))
 
             if labels is not None:
                 label_ids = labels[i]
-                label_len = label_ids.size(0)
                 ignore = torch.full(
-                    (embed_len - label_len,), -100, dtype=torch.long, device=self.device
+                    (embed_len - label_ids.size(0),), -100, dtype=torch.long, device=self.device
                 )
                 batch_labels.append(torch.cat((ignore, label_ids), dim=0))
 
@@ -256,6 +244,7 @@ class GLMM(nn.Module):
             )
         else:
             padding_side = "left"
+            batch_labels = None
 
         batch_embed = pad_sequence(
             batch_embed, batch_first=True, padding_side=padding_side, padding_value=0.0
@@ -270,7 +259,6 @@ class GLMM(nn.Module):
         batch_embed, batch_mask, batch_labels = self.build_input(
             batch_obj, prefix_ids, suffix_ids, labels=labels
         )
-
         outputs = self.llm(
             inputs_embeds=batch_embed,
             attention_mask=batch_mask,
@@ -287,12 +275,14 @@ class GLMM(nn.Module):
         return self.llm.generate(
             inputs_embeds=batch_embed,
             attention_mask=batch_mask,
+            use_cache=True,
             **gen_kwargs,
         )
 
 
 class GlmmSaveCallback(TrainerCallback):
-    """Automatically saves LoRA adapters, GNN, and projection weights at every Trainer checkpoint."""
+    """Saves LoRA adapters, GNN, and projection weights at every Trainer checkpoint."""
+
     def __init__(self, pipe):
         self.pipe = pipe
 
@@ -302,21 +292,18 @@ class GlmmSaveCallback(TrainerCallback):
 
 
 class GlmmPipe:
-    """
-    Dataset.__getitem__() --> GraphCollator.__call__() --> GLMM.forward() --> 
-    GNN.forward() --> LLM.forward() --> Trainer.train()
-    """
     def __init__(
         self,
         Dataset,
         GNN,
         LLM,
+        LMM,
         Collator,
-        ds_param={},
-        gnn_param={},
-        llm_param={},
-        lmm_param={},
-        collator_param={},
+        ds_param=None,
+        gnn_param=None,
+        llm_param=None,
+        lmm_param=None,
+        collator_param=None,
         val_split=0.1,
         seed=42,
         device="cuda:0",
@@ -324,6 +311,12 @@ class GlmmPipe:
     ):
         self.device = device
         self.output_dir = output_dir
+
+        ds_param = ds_param or {}
+        gnn_param = gnn_param or {}
+        llm_param = llm_param or {}
+        lmm_param = lmm_param or {}
+        collator_param = collator_param or {}
 
         full_dataset = Dataset(**ds_param)
         n_total = len(full_dataset)
@@ -341,17 +334,13 @@ class GlmmPipe:
             self.val_dataset = None
 
         gnn = GNN(gnn_param).to(self.device)
-        llm = LLM(**llm_param)
+        llm = LLM(**{"device": self.device, **llm_param})
 
-        self.model = GLMM(llm=llm, gnn=gnn, device=self.device, **lmm_param)
-
-        # Avoid duplicate 'labels' keyword collision with collator_param
-        c_params = {"labels": True, **collator_param}
-        self.collator = Collator(self.model.tokenizer, **c_params)
+        self.model = LMM(llm=llm, gnn=gnn, device=self.device, **lmm_param)
+        self.collator = Collator(self.model.tokenizer, **{"labels": True, **collator_param})
 
     def train(self):
-        if hasattr(self.model.llm, "enable_input_require_grads"):
-            self.model.llm.enable_input_require_grads()
+        self.model.llm.enable_input_require_grads()
 
         is_dummy = getattr(self.model.llm, "use_dummy", False)
         use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
@@ -359,11 +348,12 @@ class GlmmPipe:
 
         training_args = TrainingArguments(
             output_dir=self.output_dir,
-            per_device_train_batch_size=2,
-            per_device_eval_batch_size=4,
-            gradient_accumulation_steps=4,
+            per_device_train_batch_size=1,
+            per_device_eval_batch_size=1,
+            gradient_accumulation_steps=8,
             optim="adamw_torch" if is_dummy else "paged_adamw_8bit",
             gradient_checkpointing=True,
+            gradient_checkpointing_kwargs={"use_reentrant": False},
             learning_rate=5e-5,
             warmup_steps=1 if is_dummy else 20,
             max_grad_norm=1.0,
@@ -374,7 +364,6 @@ class GlmmPipe:
             save_steps=1 if is_dummy else 100,
             load_best_model_at_end=False,
             prediction_loss_only=True,
-            save_safetensors=False,
             logging_steps=1 if is_dummy else 10,
             num_train_epochs=1,
             bf16=use_bf16,
@@ -393,14 +382,32 @@ class GlmmPipe:
             callbacks=[GlmmSaveCallback(self)],
         )
 
+        def _save_model(output_dir=None, _internal_call=False):
+            out_dir = output_dir or trainer.args.output_dir
+            os.makedirs(out_dir, exist_ok=True)
+            sd = {
+                k: v.detach().cpu()
+                for k, v in trainer.model.state_dict().items()
+                if isinstance(v, torch.Tensor)
+            }
+            torch.save(sd, os.path.join(out_dir, "pytorch_model.bin"))
+            torch.save(trainer.args, os.path.join(out_dir, "training_args.bin"))
+
+        trainer.save_model = _save_model
         trainer.train()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     @torch.inference_mode()
-    def predict(self, molecules_dataset, batch_size=4, max_new_tokens=32):
+    def predict(self, molecules_dataset, batch_size=1, max_new_tokens=32):
         predictions = []
         prev_labels = self.collator.labels
+        was_training = self.model.training
         self.collator.labels = False
         self.model.eval()
+
+        eot_id = self.model.tokenizer.convert_tokens_to_ids("<|eot_id|>")
+        eos_ids = list({self.model.tokenizer.eos_token_id, eot_id} - {None})
 
         try:
             loader = DataLoader(
@@ -409,21 +416,24 @@ class GlmmPipe:
                 shuffle=False,
                 collate_fn=self.collator,
             )
-
             for batch in loader:
                 batch.pop("labels", None)
                 gen_ids = self.model.generate(
                     **batch,
                     max_new_tokens=max_new_tokens,
-                    eos_token_id=self.model.tokenizer.eos_token_id,
-                    pad_token_id=self.model.tokenizer.eos_token_id,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                    eos_token_id=eos_ids,
+                    pad_token_id=self.model.tokenizer.pad_token_id,
                 )
-                texts = self.model.tokenizer.batch_decode(
-                    gen_ids, skip_special_tokens=True
+                predictions.extend(
+                    self.model.tokenizer.batch_decode(
+                        gen_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
                 )
-                predictions.extend(texts)
         finally:
             self.collator.labels = prev_labels
+            self.model.train(was_training)
 
         return predictions
 
@@ -442,12 +452,12 @@ class GlmmPipe:
             },
             multimodal_path,
         )
-    
+
     def load_checkpoint(self, save_dir):
         lora_dir = os.path.join(save_dir, "lora_adapters")
         multimodal_path = os.path.join(save_dir, "gnn_and_proj.pt")
 
-        base_model = self.model.llm.model.get_base_model()
+        base_model = self.model.llm.model.unload()
         self.model.llm.model = PeftModel.from_pretrained(
             base_model,
             lora_dir,
@@ -457,6 +467,6 @@ class GlmmPipe:
         state = torch.load(multimodal_path, map_location=self.device, weights_only=True)
         self.model.gnn.load_state_dict(state["gnn"])
         self.model.projection_layer.load_state_dict(state["projection_layer"])
-        self.model.to(self.device)
+        self.model.gnn.to(self.device)
+        self.model.projection_layer.to(self.device)
         self.model.eval()
-
