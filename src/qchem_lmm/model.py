@@ -1,13 +1,23 @@
-import os
+import os, fnmatch
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Subset
 
+
+from peft import (
+    LoraConfig,
+    PeftModel,
+    TaskType,
+    get_peft_model,
+    prepare_model_for_kbit_training,
+)
+from torch_geometric.data import Batch
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -18,14 +28,6 @@ from transformers import (
     TrainerCallback,
     TrainingArguments,
 )
-from peft import (
-    LoraConfig,
-    PeftModel,
-    TaskType,
-    get_peft_model,
-    prepare_model_for_kbit_training,
-)
-from torch_geometric.data import Batch
 
 
 class Llama(nn.Module):
@@ -33,40 +35,57 @@ class Llama(nn.Module):
         self,
         model_id="meta-llama/Llama-3.2-1B-Instruct",
         use_dummy=False,
+        load_in_4bit=False,
+        use_bf16=False,
+        gradient_checkpointing=False,
         dummy_dir=".data/dummy",
+        cache_dir="./model/huggingface",
         device="cuda:0",
     ):
         super().__init__()
         self.use_dummy = use_dummy
+        self.load_in_4bit = load_in_4bit and not use_dummy
         self.model_id = self._build_dummy_model(model_id, dummy_dir) if use_dummy else model_id
 
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        load_kwargs = {
-            "dtype": torch.bfloat16,
-            "device_map": {"": device},
-            "attn_implementation": "sdpa",
-        }
+        self.compute_dtype = (
+            torch.bfloat16
+            if use_bf16 and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+            else torch.float32
+        )
 
-        if not self.use_dummy:
+        load_kwargs = {
+            "dtype": self.compute_dtype,
+            "attn_implementation": "eager",
+        }
+        if not self.use_dummy and cache_dir:
+            load_kwargs["cache_dir"] = cache_dir
+
+        if self.load_in_4bit:
+            load_kwargs["device_map"] = {"": device}
             load_kwargs["quantization_config"] = BitsAndBytesConfig(
                 load_in_4bit=True,
-                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_compute_dtype=self.compute_dtype,
                 bnb_4bit_quant_type="nf4",
                 bnb_4bit_use_double_quant=False,
             )
-            load_kwargs["cache_dir"] = "./model/huggingface"
             base_model = AutoModelForCausalLM.from_pretrained(self.model_id, **load_kwargs)
             base_model = prepare_model_for_kbit_training(
                 base_model,
-                use_gradient_checkpointing=True,
+                use_gradient_checkpointing=gradient_checkpointing,
                 gradient_checkpointing_kwargs={"use_reentrant": False},
             )
         else:
-            base_model = AutoModelForCausalLM.from_pretrained(self.model_id, **load_kwargs)
+            base_model = AutoModelForCausalLM.from_pretrained(self.model_id, **load_kwargs).to(device)
+            if gradient_checkpointing:
+                base_model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
 
+        self._sanitize_non_finite_weights(base_model)
         base_model.enable_input_require_grads()
 
         self.lora_config = LoraConfig(
@@ -78,10 +97,21 @@ class Llama(nn.Module):
             task_type=TaskType.CAUSAL_LM,
         )
         self.model = get_peft_model(base_model, self.lora_config)
-            
+
+    @staticmethod
+    def _sanitize_non_finite_weights(model: nn.Module, max_threshold: float = 100.0):
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if not p.is_floating_point():
+                    continue
+                bad = ~torch.isfinite(p) | (p.abs() > max_threshold)
+                if bad.any():
+                    print(f"Sanitizing {bad.sum().item()} corrupted values in {name}")
+                    p[bad] = 0.0
+
     @staticmethod
     def _build_dummy_model(source_id: str, dummy_dir: str) -> str:
-        """Creates and caches a tiny dummy Storm-8B model if it doesn't exist yet."""
+        """Creates and caches a tiny dummy model if it doesn't exist yet."""
         if not os.path.exists(dummy_dir):
             os.makedirs(dummy_dir, exist_ok=True)
             tokenizer = AutoTokenizer.from_pretrained(source_id)
@@ -96,7 +126,7 @@ class Llama(nn.Module):
             dummy_model = LlamaForCausalLM(config).to(torch.bfloat16)
             dummy_model.save_pretrained(dummy_dir)
             tokenizer.save_pretrained(dummy_dir)
-            print(f"Saved dummy Storm-8B model to {dummy_dir}")
+            print(f"Saved dummy model to {dummy_dir}")
 
         return dummy_dir
 
@@ -108,6 +138,13 @@ class Llama(nn.Module):
 
     def gradient_checkpointing_enable(self, **kwargs):
         self.model.gradient_checkpointing_enable(**kwargs)
+
+    def gradient_checkpointing_disable(self):
+        self.model.gradient_checkpointing_disable()
+
+    @property
+    def is_gradient_checkpointing(self):
+        return getattr(self.model, "is_gradient_checkpointing", False)
 
     def enable_input_require_grads(self):
         self.model.enable_input_require_grads()
@@ -148,8 +185,18 @@ class GraphCollator:
         batch_obj = Batch.from_data_list(molecules)
         batch_size = batch_obj.num_graphs
 
-        prefix_ids = torch.tensor(self.prefix_ids, dtype=torch.long).unsqueeze(0).expand(batch_size, -1).clone()
-        suffix_ids = torch.tensor(self.suffix_ids, dtype=torch.long).unsqueeze(0).expand(batch_size, -1).clone()
+        prefix_ids = (
+            torch.tensor(self.prefix_ids, dtype=torch.long)
+            .unsqueeze(0)
+            .expand(batch_size, -1)
+            .clone()
+        )
+        suffix_ids = (
+            torch.tensor(self.suffix_ids, dtype=torch.long)
+            .unsqueeze(0)
+            .expand(batch_size, -1)
+            .clone()
+        )
 
         out = {
             "batch_obj": batch_obj,
@@ -179,47 +226,52 @@ class GLMM(nn.Module):
         self,
         gnn,
         llm,
-        in_dim=256,
-        hidden_dim=512,
         out_dim=256,
         llm_dim=None,
-        output_dir="./data",
         device="cuda:0",
     ):
         super().__init__()
-        self.output_dir = output_dir
         self.device = device
         self.llm = llm
         self.tokenizer = self.llm.tokenizer
         self.gnn = gnn
 
         actual_llm_dim = llm_dim or self.llm.get_input_embeddings().embedding_dim
-        self.projection_layer = nn.Linear(out_dim, actual_llm_dim).to(
-            device=self.device, dtype=torch.bfloat16
-        )
-        self.proj_dim = out_dim
+        self.projection_layer = nn.Sequential(
+            nn.LayerNorm(out_dim),
+            nn.Linear(out_dim, actual_llm_dim),
+        ).to(device=self.device)
+        nn.init.normal_(self.projection_layer[1].weight, std=0.02)
+        nn.init.zeros_(self.projection_layer[1].bias)
 
     def gradient_checkpointing_enable(self, **kwargs):
         self.llm.gradient_checkpointing_enable(**kwargs)
 
+    def gradient_checkpointing_disable(self):
+        self.llm.gradient_checkpointing_disable()
+
     def build_input(self, batch_obj, prefix_ids, suffix_ids, labels=None):
         embed_layer = self.llm.get_input_embeddings()
-        prefix_embed = embed_layer(prefix_ids.to(self.device)).to(torch.bfloat16)
-        suffix_embed = embed_layer(suffix_ids.to(self.device)).to(torch.bfloat16)
+        prefix_embed = embed_layer(prefix_ids.to(self.device))
+        suffix_embed = embed_layer(suffix_ids.to(self.device))
+        embed_dtype = prefix_embed.dtype
 
         if labels is not None:
             labels = [lbl.to(self.device) for lbl in labels]
-            label_embed = [embed_layer(lbl).to(torch.bfloat16) for lbl in labels]
+            label_embed = [embed_layer(lbl) for lbl in labels]
 
         batch_obj = batch_obj.to(self.device)
         batch_size, ptr = batch_obj.num_graphs, batch_obj.ptr
-        batch_gnn_embed = self.gnn(batch_obj)
 
+        with torch.amp.autocast(device_type="cuda", enabled=False):
+            batch_gnn_embed = self.gnn(batch_obj)
+
+        proj_dtype = self.projection_layer[1].weight.dtype
         batch_embed, batch_mask, batch_labels = [], [], []
 
         for i in range(batch_size):
-            gnn_embed = batch_gnn_embed[ptr[i] : ptr[i + 1]].to(torch.bfloat16)
-            gnn_proj = self.projection_layer(gnn_embed)
+            gnn_embed = batch_gnn_embed[ptr[i] : ptr[i + 1]].to(proj_dtype)
+            gnn_proj = self.projection_layer(gnn_embed).to(embed_dtype)
 
             embed_segs = [prefix_embed[i], gnn_proj, suffix_embed[i]]
             if labels is not None:
@@ -233,24 +285,26 @@ class GLMM(nn.Module):
             if labels is not None:
                 label_ids = labels[i]
                 ignore = torch.full(
-                    (embed_len - label_ids.size(0),), -100, dtype=torch.long, device=self.device
+                    (embed_len - label_ids.size(0),),
+                    -100,
+                    dtype=torch.long,
+                    device=self.device,
                 )
                 batch_labels.append(torch.cat((ignore, label_ids), dim=0))
 
-        if labels is not None:
-            padding_side = "right"
-            batch_labels = pad_sequence(
-                batch_labels, batch_first=True, padding_side=padding_side, padding_value=-100
-            )
-        else:
-            padding_side = "left"
-            batch_labels = None
-
+        padding_side = "right" if labels is not None else "left"
         batch_embed = pad_sequence(
             batch_embed, batch_first=True, padding_side=padding_side, padding_value=0.0
         )
         batch_mask = pad_sequence(
             batch_mask, batch_first=True, padding_side=padding_side, padding_value=0
+        )
+        batch_labels = (
+            pad_sequence(
+                batch_labels, batch_first=True, padding_side=padding_side, padding_value=-100
+            )
+            if labels is not None
+            else None
         )
 
         return batch_embed, batch_mask, batch_labels
@@ -259,13 +313,28 @@ class GLMM(nn.Module):
         batch_embed, batch_mask, batch_labels = self.build_input(
             batch_obj, prefix_ids, suffix_ids, labels=labels
         )
+
         outputs = self.llm(
             inputs_embeds=batch_embed,
             attention_mask=batch_mask,
-            labels=batch_labels,
             return_dict=True,
         )
-        return {"loss": outputs.loss, "logits": outputs.logits}
+
+        loss = None
+        if batch_labels is not None:
+            shift_logits = outputs.logits[:, :-1, :]
+            shift_labels = batch_labels[:, 1:]
+            valid = shift_labels != -100
+            loss = F.cross_entropy(
+                shift_logits[valid].float(),
+                shift_labels[valid],
+            )
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite loss={loss} | logits_max={shift_logits[valid].abs().max()}"
+                )
+
+        return {"loss": loss, "logits": outputs.logits}
 
     @torch.inference_mode()
     def generate(self, batch_obj, prefix_ids, suffix_ids, **gen_kwargs):
@@ -304,6 +373,7 @@ class GlmmPipe:
         llm_param=None,
         lmm_param=None,
         collator_param=None,
+        max_samples=None,
         val_split=0.1,
         seed=42,
         device="cuda:0",
@@ -321,16 +391,23 @@ class GlmmPipe:
         full_dataset = Dataset(**ds_param)
         n_total = len(full_dataset)
 
-        if val_split and val_split > 0:
-            n_val = int(n_total * val_split)
-            n_train = n_total - n_val
-            gen = torch.Generator().manual_seed(seed)
-            indices = torch.randperm(n_total, generator=gen).tolist()
+        gen = torch.Generator().manual_seed(seed)
+        indices = torch.randperm(n_total, generator=gen).tolist()
 
+        if max_samples is not None:
+            if isinstance(max_samples, float) and 0 < max_samples < 1:
+                n_subset = int(n_total * max_samples)
+            else:
+                n_subset = min(int(max_samples), n_total)
+            indices = indices[:n_subset]
+
+        if val_split and val_split > 0:
+            n_val = int(len(indices) * val_split)
+            n_train = len(indices) - n_val
             self.train_dataset = Subset(full_dataset, indices[:n_train])
             self.val_dataset = Subset(full_dataset, indices[n_train:])
         else:
-            self.train_dataset = full_dataset
+            self.train_dataset = Subset(full_dataset, indices)
             self.val_dataset = None
 
         gnn = GNN(gnn_param).to(self.device)
@@ -339,33 +416,66 @@ class GlmmPipe:
         self.model = LMM(llm=llm, gnn=gnn, device=self.device, **lmm_param)
         self.collator = Collator(self.model.tokenizer, **{"labels": True, **collator_param})
 
-    def train(self):
+    def train(
+        self,
+        num_train_epochs=1,
+        learning_rate=2e-5,
+        gradient_accumulation_steps=8,
+        warmup_steps=None,
+        eval_steps=None,
+        save_steps=None,
+    ):
         self.model.llm.enable_input_require_grads()
 
         is_dummy = getattr(self.model.llm, "use_dummy", False)
-        use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        has_cuda = torch.cuda.is_available()
+        use_bf16 = getattr(self.model.llm, "compute_dtype", torch.float32) == torch.bfloat16
+        use_grad_ckpt = getattr(self.model.llm, "is_gradient_checkpointing", False)
         has_val = self.val_dataset is not None
+
+        per_device_train_batch_size = 1
+        n_train = len(self.train_dataset)
+        effective_batch = per_device_train_batch_size * gradient_accumulation_steps
+        steps_per_epoch = max(1, (n_train + effective_batch - 1) // effective_batch)
+        total_steps = max(1, steps_per_epoch * num_train_epochs)
+
+        resolved_warmup = (
+            warmup_steps
+            if warmup_steps is not None
+            else (1 if is_dummy else min(20, max(1, total_steps // 10)))
+        )
+        resolved_eval = (
+            eval_steps
+            if eval_steps is not None
+            else (1 if is_dummy else min(100, max(1, total_steps // 2)))
+        )
+        resolved_save = (
+            save_steps
+            if save_steps is not None
+            else (1 if is_dummy else min(100, max(1, total_steps // 2)))
+        )
+        resolved_logging = 1 if is_dummy else min(10, max(1, total_steps // 5))
 
         training_args = TrainingArguments(
             output_dir=self.output_dir,
-            per_device_train_batch_size=1,
+            per_device_train_batch_size=per_device_train_batch_size,
             per_device_eval_batch_size=1,
-            gradient_accumulation_steps=8,
-            optim="adamw_torch" if is_dummy else "paged_adamw_8bit",
-            gradient_checkpointing=True,
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            optim="adamw_torch",
+            gradient_checkpointing=use_grad_ckpt,
             gradient_checkpointing_kwargs={"use_reentrant": False},
-            learning_rate=5e-5,
-            warmup_steps=1 if is_dummy else 20,
+            learning_rate=learning_rate,
+            warmup_steps=resolved_warmup,
             max_grad_norm=1.0,
             lr_scheduler_type="cosine",
             eval_strategy="steps" if has_val else "no",
-            eval_steps=1 if is_dummy else 100,
+            eval_steps=resolved_eval,
             save_strategy="steps",
-            save_steps=1 if is_dummy else 100,
+            save_steps=resolved_save,
             load_best_model_at_end=False,
             prediction_loss_only=True,
-            logging_steps=1 if is_dummy else 10,
-            num_train_epochs=1,
+            logging_steps=resolved_logging,
+            num_train_epochs=num_train_epochs,
             bf16=use_bf16,
             fp16=False,
             report_to="none",
@@ -385,17 +495,11 @@ class GlmmPipe:
         def _save_model(output_dir=None, _internal_call=False):
             out_dir = output_dir or trainer.args.output_dir
             os.makedirs(out_dir, exist_ok=True)
-            sd = {
-                k: v.detach().cpu()
-                for k, v in trainer.model.state_dict().items()
-                if isinstance(v, torch.Tensor)
-            }
-            torch.save(sd, os.path.join(out_dir, "pytorch_model.bin"))
             torch.save(trainer.args, os.path.join(out_dir, "training_args.bin"))
 
         trainer.save_model = _save_model
         trainer.train()
-        if torch.cuda.is_available():
+        if has_cuda:
             torch.cuda.empty_cache()
 
     @torch.inference_mode()
@@ -403,8 +507,12 @@ class GlmmPipe:
         predictions = []
         prev_labels = self.collator.labels
         was_training = self.model.training
+        had_grad_ckpt = getattr(self.model.llm, "is_gradient_checkpointing", False)
+
         self.collator.labels = False
         self.model.eval()
+        if had_grad_ckpt and hasattr(self.model, "gradient_checkpointing_disable"):
+            self.model.gradient_checkpointing_disable()
 
         eot_id = self.model.tokenizer.convert_tokens_to_ids("<|eot_id|>")
         eos_ids = list({self.model.tokenizer.eos_token_id, eot_id} - {None})
@@ -429,10 +537,17 @@ class GlmmPipe:
                 )
                 predictions.extend(
                     self.model.tokenizer.batch_decode(
-                        gen_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                        gen_ids,
+                        skip_special_tokens=True,
+                        clean_up_tokenization_spaces=False,
+                    )
                 )
         finally:
             self.collator.labels = prev_labels
+            if had_grad_ckpt:
+                self.model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
             self.model.train(was_training)
 
         return predictions
@@ -470,3 +585,159 @@ class GlmmPipe:
         self.model.gnn.to(self.device)
         self.model.projection_layer.to(self.device)
         self.model.eval()
+
+
+class StabilityHarness:
+    """Selectable diagnostic harness for auditing weights, activations, and gradients."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        enabled: bool = True,
+        check_weights: bool = True,
+        check_forward: bool = True,
+        check_backward: bool = True,
+        weight_max_threshold: float = 100.0,
+        act_max_threshold: float = 1e4,
+        grad_max_threshold: float = 1e4,
+        include: list[str] | None = None,   # e.g. ["*gnn*", "*lm_head*", "*norm*"]
+        exclude: list[str] | None = None,
+        fail_fast: bool = True,
+    ):
+        self.model = model
+        self.enabled = enabled
+        self.check_weights = check_weights
+        self.check_forward = check_forward
+        self.check_backward = check_backward
+        self.weight_max_threshold = weight_max_threshold
+        self.act_max_threshold = act_max_threshold
+        self.grad_max_threshold = grad_max_threshold
+        self.include = include
+        self.exclude = exclude or []
+        self.fail_fast = fail_fast
+
+        self._handles = []
+        self.issues = []
+
+    def _matches(self, name: str) -> bool:
+        if self.include and not any(fnmatch.fnmatch(name, pat) for pat in self.include):
+            return False
+        if any(fnmatch.fnmatch(name, pat) for pat in self.exclude):
+            return False
+        return True
+
+    def _record(self, msg: str):
+        self.issues.append(msg)
+        if self.fail_fast:
+            raise RuntimeError(f"[StabilityHarness] {msg}")
+        print(f"[StabilityHarness] {msg}")
+
+    def audit_weights(self, sanitize: bool = False) -> list[dict]:
+        """Scan parameters for NaN, Inf, or extreme magnitudes."""
+        flagged = []
+        with torch.no_grad():
+            for name, p in self.model.named_parameters():
+                if not self._matches(name) or p.numel() == 0 or not p.is_floating_point():
+                    continue
+                t = p.detach()
+                n_nan = torch.isnan(t).sum().item()
+                n_inf = torch.isinf(t).sum().item()
+                finite_vals = t[torch.isfinite(t)]
+                max_abs = finite_vals.abs().max().item() if finite_vals.numel() > 0 else float("inf")
+
+                if n_nan > 0 or n_inf > 0 or max_abs > self.weight_max_threshold:
+                    info = {
+                        "name": name,
+                        "dtype": str(t.dtype),
+                        "nan": n_nan,
+                        "inf": n_inf,
+                        "max_abs": max_abs,
+                    }
+                    flagged.append(info)
+                    if sanitize:
+                        bad = ~torch.isfinite(p) | (p.abs() > self.weight_max_threshold)
+                        p[bad] = 0.0
+                    else:
+                        self._record(
+                            f"WEIGHT {name} | dtype={t.dtype} | nan={n_nan} | inf={n_inf} | max_abs={max_abs:.4g}"
+                        )
+        return flagged
+
+    def _iter_tensors(self, obj):
+        if torch.is_tensor(obj):
+            yield obj
+        elif isinstance(obj, (tuple, list)):
+            for x in obj:
+                yield from self._iter_tensors(x)
+        elif isinstance(obj, dict):
+            for x in obj.values():
+                yield from self._iter_tensors(x)
+
+    def _attach_forward_hooks(self):
+        for name, mod in self.model.named_modules():
+            if not name or not self._matches(name):
+                continue
+            # Hook leaf modules only so the first failing layer is pinpointed cleanly
+            if len(list(mod.children())) > 0:
+                continue
+
+            def _fwd_hook(module, inp, out, n=name):
+                for t in self._iter_tensors(out):
+                    if not t.is_floating_point() or t.numel() == 0:
+                        continue
+                    if not torch.isfinite(t).all():
+                        n_nan = torch.isnan(t).sum().item()
+                        n_inf = torch.isinf(t).sum().item()
+                        self._record(
+                            f"FORWARD {n} ({type(module).__name__}) | dtype={t.dtype} | nan={n_nan} | inf={n_inf}"
+                        )
+                        return
+                    max_abs = t.detach().abs().max().item()
+                    if max_abs > self.act_max_threshold:
+                        self._record(
+                            f"FORWARD {n} ({type(module).__name__}) | dtype={t.dtype} | max_abs={max_abs:.4g}"
+                        )
+                        return
+
+            self._handles.append(mod.register_forward_hook(_fwd_hook))
+
+    def _attach_backward_hooks(self):
+        for name, p in self.model.named_parameters():
+            if not p.requires_grad or not self._matches(name):
+                continue
+
+            def _bwd_hook(grad, n=name):
+                if not torch.isfinite(grad).all():
+                    n_nan = torch.isnan(grad).sum().item()
+                    n_inf = torch.isinf(grad).sum().item()
+                    self._record(f"GRAD {n} | dtype={grad.dtype} | nan={n_nan} | inf={n_inf}")
+                else:
+                    max_abs = grad.detach().abs().max().item()
+                    if max_abs > self.grad_max_threshold:
+                        self._record(f"GRAD {n} | dtype={grad.dtype} | max_abs={max_abs:.4g}")
+                return grad
+
+            self._handles.append(p.register_hook(_bwd_hook))
+
+    def attach(self):
+        if not self.enabled:
+            return self
+        if self.check_weights:
+            self.audit_weights(sanitize=False)
+        if self.check_forward:
+            self._attach_forward_hooks()
+        if self.check_backward:
+            self._attach_backward_hooks()
+        return self
+
+    def detach(self):
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+
+    def __enter__(self):
+        return self.attach()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.detach()
+        return False
