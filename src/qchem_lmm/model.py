@@ -1,4 +1,4 @@
-import os, fnmatch
+import os, fnmatch, json
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
@@ -59,7 +59,7 @@ class Llama(nn.Module):
 
         load_kwargs = {
             "dtype": self.compute_dtype,
-            "attn_implementation": "eager",
+            "attn_implementation": "sdpa",
         }
         if not self.use_dummy and cache_dir:
             load_kwargs["cache_dir"] = cache_dir
@@ -111,7 +111,8 @@ class Llama(nn.Module):
 
     @staticmethod
     def _build_dummy_model(source_id: str, dummy_dir: str) -> str:
-        """Creates and caches a tiny dummy model if it doesn't exist yet."""
+        """Creates and caches a tiny dummy model if it doesn't exist yet.
+        source_id is for the huggingface model.tokenizer"""
         if not os.path.exists(dummy_dir):
             os.makedirs(dummy_dir, exist_ok=True)
             tokenizer = AutoTokenizer.from_pretrained(source_id)
@@ -154,7 +155,11 @@ class Llama(nn.Module):
 
 
 class GraphCollator:
-    """Collates PyG Data objects with chat prompt tokens for GLMM."""
+    """Collates PyG Data objects with chat prompt tokens for GLMM.
+    Formatted for Llama3.x-Instruct
+    Creates a Batch object, a batch of chat prompt tokens and optionally 
+    a batch of tokenized labels to be passed to the GNN and LLM.
+    """
 
     def __init__(
         self,
@@ -220,7 +225,9 @@ class GraphCollator:
 
 
 class GLMM(nn.Module):
-    """Graph Large Multimodal Model."""
+    """Graph Large Multimodal Model.
+    A model which encodes molecules with a Graph Neural Net and passes the encoding 
+    with instructions to a Large Language Model"""
 
     def __init__(
         self,
@@ -350,14 +357,43 @@ class GLMM(nn.Module):
 
 
 class GlmmSaveCallback(TrainerCallback):
-    """Saves LoRA adapters, GNN, and projection weights at every Trainer checkpoint."""
-
     def __init__(self, pipe):
         self.pipe = pipe
+        self.best_eval_loss = float("inf")
+
+    def _save_glmm_checkpoint(self, save_dir, metrics=None, step=None):
+        os.makedirs(save_dir, exist_ok=True)
+        
+        # 1. Save LoRA adapter & tokenizer
+        self.pipe.model.llm.model.save_pretrained(save_dir)
+        self.pipe.model.tokenizer.save_pretrained(save_dir)
+
+        # 2. Save GNN and multimodal projector weights
+        torch.save(self.pipe.model.gnn.state_dict(), os.path.join(save_dir, "gnn.pt"))
+        torch.save(
+            self.pipe.model.projection_layer.state_dict(),
+            os.path.join(save_dir, "projection_layer.pt"),
+        )
+
+        # 3. Record metadata so you know which step/loss produced this checkpoint
+        meta = {"step": step, **(metrics or {})}
+        with open(os.path.join(save_dir, "checkpoint_meta.json"), "w") as f:
+            json.dump(meta, f, indent=2)
 
     def on_save(self, args, state, control, **kwargs):
         ckpt_dir = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
-        self.pipe.save_checkpoint(ckpt_dir)
+        self._save_glmm_checkpoint(ckpt_dir, step=state.global_step)
+
+    def on_evaluate(self, args, state, control, metrics=None, **kwargs):
+        if not metrics or "eval_loss" not in metrics:
+            return
+
+        current_loss = metrics["eval_loss"]
+        if current_loss < self.best_eval_loss:
+            self.best_eval_loss = current_loss
+            best_dir = os.path.join(args.output_dir, "best_model")
+            self._save_glmm_checkpoint(best_dir, metrics=metrics, step=state.global_step)
+            print(f"[Step {state.global_step}] New best eval_loss: {current_loss:.4f} -> Saved to {best_dir}")
 
 
 class GlmmPipe:
@@ -395,7 +431,7 @@ class GlmmPipe:
         indices = torch.randperm(n_total, generator=gen).tolist()
 
         if max_samples is not None:
-            if isinstance(max_samples, float) and 0 < max_samples < 1:
+            if isinstance(max_samples, float) and 0.0 < max_samples <= 1.0:
                 n_subset = int(n_total * max_samples)
             else:
                 n_subset = min(int(max_samples), n_total)
@@ -419,11 +455,17 @@ class GlmmPipe:
     def train(
         self,
         num_train_epochs=1,
-        learning_rate=2e-5,
-        gradient_accumulation_steps=8,
+        learning_rate=1e-4,
+        gradient_accumulation_steps=2,
+        per_device_train_batch_size=8,
+        per_device_eval_batch_size=None,
         warmup_steps=None,
+        warmup_ratio=0.05,
         eval_steps=None,
         save_steps=None,
+        logging_steps=None,
+        save_total_limit=3,
+        dataloader_num_workers=2,
     ):
         self.model.llm.enable_input_require_grads()
 
@@ -433,54 +475,54 @@ class GlmmPipe:
         use_grad_ckpt = getattr(self.model.llm, "is_gradient_checkpointing", False)
         has_val = self.val_dataset is not None
 
-        per_device_train_batch_size = 1
         n_train = len(self.train_dataset)
         effective_batch = per_device_train_batch_size * gradient_accumulation_steps
         steps_per_epoch = max(1, (n_train + effective_batch - 1) // effective_batch)
         total_steps = max(1, steps_per_epoch * num_train_epochs)
 
+        resolved_eval = eval_steps if eval_steps is not None else (1 if is_dummy else 0.2)
+        resolved_save = save_steps if save_steps is not None else (1 if is_dummy else 0.2)
+        resolved_logging = (
+            logging_steps
+            if logging_steps is not None
+            else (1 if is_dummy else max(1, min(50, total_steps // 20)))
+        )
+
         resolved_warmup = (
             warmup_steps
             if warmup_steps is not None
-            else (1 if is_dummy else min(20, max(1, total_steps // 10)))
+            else (0 if is_dummy else warmup_ratio)  # e.g., 0.05 = 5% of total steps
         )
-        resolved_eval = (
-            eval_steps
-            if eval_steps is not None
-            else (1 if is_dummy else min(100, max(1, total_steps // 2)))
-        )
-        resolved_save = (
-            save_steps
-            if save_steps is not None
-            else (1 if is_dummy else min(100, max(1, total_steps // 2)))
-        )
-        resolved_logging = 1 if is_dummy else min(10, max(1, total_steps // 5))
 
         training_args = TrainingArguments(
             output_dir=self.output_dir,
             per_device_train_batch_size=per_device_train_batch_size,
-            per_device_eval_batch_size=1,
+            per_device_eval_batch_size=per_device_eval_batch_size or per_device_train_batch_size,
+            eval_accumulation_steps=4,
             gradient_accumulation_steps=gradient_accumulation_steps,
-            optim="adamw_torch",
+            optim="adamw_torch_fused" if has_cuda else "adamw_torch",
             gradient_checkpointing=use_grad_ckpt,
-            gradient_checkpointing_kwargs={"use_reentrant": False},
+            gradient_checkpointing_kwargs={"use_reentrant": False} if use_grad_ckpt else None,
             learning_rate=learning_rate,
-            warmup_steps=resolved_warmup,
             max_grad_norm=1.0,
             lr_scheduler_type="cosine",
             eval_strategy="steps" if has_val else "no",
             eval_steps=resolved_eval,
             save_strategy="steps",
             save_steps=resolved_save,
+            save_total_limit=save_total_limit,
             load_best_model_at_end=False,
             prediction_loss_only=True,
             logging_steps=resolved_logging,
             num_train_epochs=num_train_epochs,
             bf16=use_bf16,
             fp16=False,
+            dataloader_num_workers=0 if is_dummy else dataloader_num_workers,
+            dataloader_pin_memory=has_cuda,
             report_to="none",
             remove_unused_columns=False,
             label_names=["labels"],
+            warmup_steps=resolved_warmup,
         )
 
         trainer = Trainer(
@@ -569,21 +611,25 @@ class GlmmPipe:
         )
 
     def load_checkpoint(self, save_dir):
-        lora_dir = os.path.join(save_dir, "lora_adapters")
-        multimodal_path = os.path.join(save_dir, "gnn_and_proj.pt")
-
         base_model = self.model.llm.model.unload()
         self.model.llm.model = PeftModel.from_pretrained(
             base_model,
-            lora_dir,
+            save_dir,
             is_trainable=False,
         )
-
-        state = torch.load(multimodal_path, map_location=self.device, weights_only=True)
-        self.model.gnn.load_state_dict(state["gnn"])
-        self.model.projection_layer.load_state_dict(state["projection_layer"])
-        self.model.gnn.to(self.device)
-        self.model.projection_layer.to(self.device)
+    
+        gnn_path = os.path.join(save_dir, "gnn.pt")
+        if os.path.exists(gnn_path):
+            self.model.gnn.load_state_dict(
+                torch.load(gnn_path, map_location=self.device, weights_only=True)
+            )
+    
+        proj_path = os.path.join(save_dir, "projection_layer.pt")
+        if os.path.exists(proj_path):
+            self.model.projection_layer.load_state_dict(
+                torch.load(proj_path, map_location=self.device, weights_only=True)
+            )
+    
         self.model.eval()
 
 
