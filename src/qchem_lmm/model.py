@@ -9,7 +9,6 @@ import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Subset
 
-
 from peft import (
     LoraConfig,
     PeftModel,
@@ -85,6 +84,9 @@ class Llama(nn.Module):
                     gradient_checkpointing_kwargs={"use_reentrant": False}
                 )
 
+        # Disable KV cache by default for training (overridden by use_cache=True in generate())
+        base_model.config.use_cache = False
+
         self._sanitize_non_finite_weights(base_model)
         base_model.enable_input_require_grads()
 
@@ -157,7 +159,7 @@ class Llama(nn.Module):
 class GraphCollator:
     """Collates PyG Data objects with chat prompt tokens for GLMM.
     Formatted for Llama3.x-Instruct
-    Creates a Batch object, a batch of chat prompt tokens and optionally 
+    Creates a Batch object, a batch of chat prompt tokens and optionally
     a batch of tokenized labels to be passed to the GNN and LLM.
     """
 
@@ -226,7 +228,7 @@ class GraphCollator:
 
 class GLMM(nn.Module):
     """Graph Large Multimodal Model.
-    A model which encodes molecules with a Graph Neural Net and passes the encoding 
+    A model which encodes molecules with a Graph Neural Net and passes the encoding
     with instructions to a Large Language Model"""
 
     def __init__(
@@ -324,6 +326,7 @@ class GLMM(nn.Module):
         outputs = self.llm(
             inputs_embeds=batch_embed,
             attention_mask=batch_mask,
+            use_cache=False,
             return_dict=True,
         )
 
@@ -361,28 +364,9 @@ class GlmmSaveCallback(TrainerCallback):
         self.pipe = pipe
         self.best_eval_loss = float("inf")
 
-    def _save_glmm_checkpoint(self, save_dir, metrics=None, step=None):
-        os.makedirs(save_dir, exist_ok=True)
-        
-        # 1. Save LoRA adapter & tokenizer
-        self.pipe.model.llm.model.save_pretrained(save_dir)
-        self.pipe.model.tokenizer.save_pretrained(save_dir)
-
-        # 2. Save GNN and multimodal projector weights
-        torch.save(self.pipe.model.gnn.state_dict(), os.path.join(save_dir, "gnn.pt"))
-        torch.save(
-            self.pipe.model.projection_layer.state_dict(),
-            os.path.join(save_dir, "projection_layer.pt"),
-        )
-
-        # 3. Record metadata so you know which step/loss produced this checkpoint
-        meta = {"step": step, **(metrics or {})}
-        with open(os.path.join(save_dir, "checkpoint_meta.json"), "w") as f:
-            json.dump(meta, f, indent=2)
-
     def on_save(self, args, state, control, **kwargs):
         ckpt_dir = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
-        self._save_glmm_checkpoint(ckpt_dir, step=state.global_step)
+        self.pipe.save_checkpoint(ckpt_dir, step=state.global_step)
 
     def on_evaluate(self, args, state, control, metrics=None, **kwargs):
         if not metrics or "eval_loss" not in metrics:
@@ -392,8 +376,10 @@ class GlmmSaveCallback(TrainerCallback):
         if current_loss < self.best_eval_loss:
             self.best_eval_loss = current_loss
             best_dir = os.path.join(args.output_dir, "best_model")
-            self._save_glmm_checkpoint(best_dir, metrics=metrics, step=state.global_step)
-            print(f"[Step {state.global_step}] New best eval_loss: {current_loss:.4f} -> Saved to {best_dir}")
+            self.pipe.save_checkpoint(best_dir, metrics=metrics, step=state.global_step)
+            print(
+                f"[Step {state.global_step}] New best eval_loss: {current_loss:.4f} -> Saved to {best_dir}"
+            )
 
 
 class GlmmPipe:
@@ -472,7 +458,6 @@ class GlmmPipe:
         is_dummy = getattr(self.model.llm, "use_dummy", False)
         has_cuda = torch.cuda.is_available()
         use_bf16 = getattr(self.model.llm, "compute_dtype", torch.float32) == torch.bfloat16
-        use_grad_ckpt = getattr(self.model.llm, "is_gradient_checkpointing", False)
         has_val = self.val_dataset is not None
 
         n_train = len(self.train_dataset)
@@ -488,10 +473,11 @@ class GlmmPipe:
             else (1 if is_dummy else max(1, min(50, total_steps // 20)))
         )
 
+        # Always pass an integer so warmup_steps works on both transformers 4.x and 5.x
         resolved_warmup = (
-            warmup_steps
+            int(warmup_steps)
             if warmup_steps is not None
-            else (0 if is_dummy else warmup_ratio)  # e.g., 0.05 = 5% of total steps
+            else (0 if is_dummy else int(total_steps * warmup_ratio))
         )
 
         training_args = TrainingArguments(
@@ -501,8 +487,8 @@ class GlmmPipe:
             eval_accumulation_steps=4,
             gradient_accumulation_steps=gradient_accumulation_steps,
             optim="adamw_torch_fused" if has_cuda else "adamw_torch",
-            gradient_checkpointing=use_grad_ckpt,
-            gradient_checkpointing_kwargs={"use_reentrant": False} if use_grad_ckpt else None,
+            # Gradient checkpointing is already configured on base_model in Llama.__init__
+            gradient_checkpointing=False,
             learning_rate=learning_rate,
             max_grad_norm=1.0,
             lr_scheduler_type="cosine",
@@ -594,21 +580,25 @@ class GlmmPipe:
 
         return predictions
 
-    def save_checkpoint(self, save_dir):
+    def save_checkpoint(self, save_dir, metrics=None, step=None):
         os.makedirs(save_dir, exist_ok=True)
 
-        lora_dir = os.path.join(save_dir, "lora_adapters")
-        self.model.llm.model.save_pretrained(lora_dir)
-        self.model.tokenizer.save_pretrained(lora_dir)
+        # 1. Save LoRA adapter & tokenizer at checkpoint root
+        self.model.llm.model.save_pretrained(save_dir)
+        self.model.tokenizer.save_pretrained(save_dir)
 
-        multimodal_path = os.path.join(save_dir, "gnn_and_proj.pt")
+        # 2. Save GNN and multimodal projector weights
+        torch.save(self.model.gnn.state_dict(), os.path.join(save_dir, "gnn.pt"))
         torch.save(
-            {
-                "gnn": self.model.gnn.state_dict(),
-                "projection_layer": self.model.projection_layer.state_dict(),
-            },
-            multimodal_path,
+            self.model.projection_layer.state_dict(),
+            os.path.join(save_dir, "projection_layer.pt"),
         )
+
+        # 3. Record metadata if provided
+        if step is not None or metrics:
+            meta = {"step": step, **(metrics or {})}
+            with open(os.path.join(save_dir, "checkpoint_meta.json"), "w") as f:
+                json.dump(meta, f, indent=2)
 
     def load_checkpoint(self, save_dir):
         base_model = self.model.llm.model.unload()
@@ -617,19 +607,19 @@ class GlmmPipe:
             save_dir,
             is_trainable=False,
         )
-    
+
         gnn_path = os.path.join(save_dir, "gnn.pt")
         if os.path.exists(gnn_path):
             self.model.gnn.load_state_dict(
                 torch.load(gnn_path, map_location=self.device, weights_only=True)
             )
-    
+
         proj_path = os.path.join(save_dir, "projection_layer.pt")
         if os.path.exists(proj_path):
             self.model.projection_layer.load_state_dict(
                 torch.load(proj_path, map_location=self.device, weights_only=True)
             )
-    
+
         self.model.eval()
 
 
@@ -646,7 +636,7 @@ class StabilityHarness:
         weight_max_threshold: float = 100.0,
         act_max_threshold: float = 1e4,
         grad_max_threshold: float = 1e4,
-        include: list[str] | None = None,   # e.g. ["*gnn*", "*lm_head*", "*norm*"]
+        include: list[str] | None = None,  # e.g. ["*gnn*", "*lm_head*", "*norm*"]
         exclude: list[str] | None = None,
         fail_fast: bool = True,
     ):
