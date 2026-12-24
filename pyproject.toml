@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "qchem",
+    "cosmosis",
     "torch==2.12.1+cu126",
     "torchvision==0.27.1+cu126",
     "torchaudio==2.11.0",
@@ -40,12 +41,9 @@ url = "https://data.pyg.org/whl/torch-2.12.0+cu126.html"
 format = "flat"
 explicit = true
 
-[tool.uv.workspace]
-members = ["qchem", "qchem/cosmosis"]
-
 [tool.uv.sources]
-cosmosis = { workspace = true } 
-qchem = { workspace = true }
+cosmosis = { path = "qchem/cosmosis", editable = true }
+qchem = { path = "qchem", editable = true }
 torch = { index = "pytorch-cu126" }
 torchvision = { index = "pytorch-cu126" }
 torchaudio = { index = "pytorch-cu126" }

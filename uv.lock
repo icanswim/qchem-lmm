@@ -8,13 +8,6 @@ supported-markers = [
     "python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 
-[manifest]
-members = [
-    "cosmosis",
-    "qchem",
-    "qchem-lmm",
-]
-
 [[package]]
 name = "accelerate"
 version = "1.15.0"
@@ -360,12 +353,6 @@ dependencies = [
     { name = "torchvision" },
 ]
 
-[package.dev-dependencies]
-dev = [
-    { name = "ipykernel" },
-    { name = "jupyterlab" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "matplotlib", specifier = ">=3.11.2" },
@@ -373,10 +360,10 @@ requires-dist = [
     { name = "pandas", specifier = ">=3.0.6" },
     { name = "scikit-learn", specifier = ">=1.9.1" },
     { name = "scipy", specifier = ">=1.18.1" },
-    { name = "torch", specifier = ">=2.12.0,<2.13.0" },
-    { name = "torchaudio", specifier = "==2.11.0" },
+    { name = "torch", specifier = ">=2.12.0,<2.13.0", index = "https://download.pytorch.org/whl/cu126/" },
+    { name = "torchaudio", specifier = "<=2.11.0", index = "https://download.pytorch.org/whl/cu126/" },
     { name = "torcheval", specifier = ">=0.0.7" },
-    { name = "torchvision", specifier = ">=0.27.0,<0.28.0" },
+    { name = "torchvision", specifier = ">=0.27.0,<0.28.0", index = "https://download.pytorch.org/whl/cu126/" },
 ]
 
 [package.metadata.requires-dev]
@@ -1753,12 +1740,6 @@ dependencies = [
     { name = "torch-sparse" },
 ]
 
-[package.dev-dependencies]
-dev = [
-    { name = "ipykernel" },
-    { name = "jupyterlab" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "cosmosis", editable = "qchem/cosmosis" },
@@ -1784,6 +1765,7 @@ source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
     { name = "bitsandbytes" },
+    { name = "cosmosis" },
     { name = "cuda-bindings" },
     { name = "cuda-pathfinder" },
     { name = "peft" },
@@ -1805,6 +1787,7 @@ dev = [
 requires-dist = [
     { name = "accelerate", specifier = ">=1.14.0" },
     { name = "bitsandbytes", specifier = ">=0.50.2" },
+    { name = "cosmosis", editable = "qchem/cosmosis" },
     { name = "cuda-bindings", specifier = ">=12.9.4,<13.0.0" },
     { name = "cuda-pathfinder", specifier = ">=1.8.0" },
     { name = "peft", specifier = ">=0.21.2" },
